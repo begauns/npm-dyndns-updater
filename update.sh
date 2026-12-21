@@ -33,7 +33,7 @@ if [[ "$FORCE_SYNC_ONCE" != "0" && "$FORCE_SYNC_ONCE" != "1" ]]; then
   exit 1
 fi
 
-for cmd in curl jq getent awk; do
+for cmd in curl jq getent; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     printf 'Fehler: benötigtes Kommando nicht gefunden: %s\n' "$cmd" >&2
     exit 1
@@ -367,10 +367,26 @@ sync_access_list() {
 
 resolve_ipv4() {
   local host="$1"
-  local ip
-  ip=$(getent ahosts "$host" 2>/dev/null | \
-    awk '$1 ~ /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/ {print $1; exit}' || true)
-  printf '%s' "$ip"
+  local ip rest octet
+  local -a octets
+
+  while read -r ip rest; do
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      IFS=. read -r -a octets <<< "$ip"
+      local valid=1
+      for octet in "${octets[@]}"; do
+        if (( 10#$octet > 255 )); then
+          valid=0
+          break
+        fi
+      done
+      if (( valid == 1 )); then
+        printf '%s' "$ip"
+        return 0
+      fi
+    fi
+  done < <(getent ahosts "$host" 2>/dev/null || true)
+  return 0
 }
 
 wait_interval() {

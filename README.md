@@ -81,7 +81,7 @@ docker compose up -d
 
 Diese Variante nutzt das bereits gebaute Image aus GitHub Container Registry (GHCR):
 
-- Image: `ghcr.io/begauns/npm-dyndns-updater:api-v1`
+- Image: `ghcr.io/begauns/npm-dyndns-updater:api-v2`
 
 Start:
 

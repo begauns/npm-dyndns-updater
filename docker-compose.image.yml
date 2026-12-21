@@ -1,6 +1,6 @@
 services:
   npm-dyndns-updater:
-    image: ghcr.io/begauns/npm-dyndns-updater:api-v1
+    image: ghcr.io/begauns/npm-dyndns-updater:api-v2
     container_name: npm-dyndns-updater
     restart: unless-stopped
 
