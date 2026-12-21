@@ -27,6 +27,12 @@ if [[ ! "$RECONCILE_INTERVAL" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+FORCE_SYNC_ONCE="${FORCE_SYNC_ONCE:-1}"
+if [[ "$FORCE_SYNC_ONCE" != "0" && "$FORCE_SYNC_ONCE" != "1" ]]; then
+  printf 'Fehler: FORCE_SYNC_ONCE muss 0 oder 1 sein\n' >&2
+  exit 1
+fi
+
 for cmd in curl jq getent awk; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     printf 'Fehler: benötigtes Kommando nicht gefunden: %s\n' "$cmd" >&2
@@ -37,6 +43,7 @@ done
 API_BASE="${NPM_API_URL%/}"
 CACHED_IP=""
 LAST_SYNC_AT=0
+FORCE_SYNC_PENDING="$FORCE_SYNC_ONCE"
 STOP=0
 SLEEP_PID=""
 ACTIVE_CURL_PID=""
@@ -281,12 +288,16 @@ sync_access_list() {
   first_allow=$(jq -r '[.clients[] | select(.directive == "allow") | .address][0] // empty' \
     "$API_BODY" 2>/dev/null) || first_allow=""
 
-  if (( allow_count > 0 && unique_allows == 1 )) && [[ "$first_allow" == "$new_ip" ]]; then
+  if (( allow_count > 0 && unique_allows == 1 && FORCE_SYNC_PENDING == 0 )) && [[ "$first_allow" == "$new_ip" ]]; then
     stop_check || return 1
     CACHED_IP="$new_ip"
     LAST_SYNC_AT=$SECONDS
     log "Access-List '$ACCESS_LIST_NAME' (ID $acl_id) bereits aktuell: $new_ip"
     return 0
+  fi
+
+  if (( FORCE_SYNC_PENDING == 1 )); then
+    log "Erzwinge initialen Sync der Access-List '$ACCESS_LIST_NAME' (ID $acl_id) für $new_ip"
   fi
 
   if (( allow_count > 0 )); then
@@ -350,6 +361,7 @@ sync_access_list() {
 
   CACHED_IP="$new_ip"
   LAST_SYNC_AT=$SECONDS
+  FORCE_SYNC_PENDING=0
   log "Access-List '$ACCESS_LIST_NAME' (ID $acl_id) auf $new_ip aktualisiert und verifiziert"
 }
 
