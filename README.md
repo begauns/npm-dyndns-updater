@@ -1,21 +1,29 @@
 # npm-dyndns-updater
 
 Kleiner Docker-Container, der eine Access-List in Nginx Proxy Manager (NPM) automatisch
-auf die aktuelle IP eines DynDNS-Hosts setzt. Die Zuordnung erfolgt über den **Namen**
-der Access-List in der NPM-Datenbank (SQLite).
+auf die aktuelle IPv4-Adresse eines DynDNS-Hosts setzt. Die Aktualisierung erfolgt über
+die offizielle NPM-REST-API; NPM regeneriert dadurch seine nginx-Konfigurationen und
+lädt nginx neu.
 
 Der Container:
-- löst regelmäßig einen DynDNS-Hostnamen auf,
-- findet in der `database.sqlite` von NPM die passende Access-List (`access_list`),
-- aktualisiert deren `allow`-Einträge (`access_list_client`) auf die neue IP,
-- und führt anschließend `nginx -t && nginx -s reload` im NPM-Container aus.
+- löst regelmäßig einen DynDNS-Hostnamen per `getent ahosts` auf (erster IPv4-Treffer),
+- liest beim Start die aktuelle `allow`-Adresse der Access-List einmalig per API und
+  cached sie lokal,
+- ruft die API danach nur bei einer IP-Änderung auf,
+- setzt bei einer Änderung alle `allow`-Einträge auf die neue IP (oder ergänzt einen,
+  falls keiner existiert), behält andere Direktiven bei und dedupliziert die Clients,
+- schreibt die vollständige Client-Liste per `PUT` zurück und verifiziert das Ergebnis
+  anschließend per `GET`.
 
 ## Voraussetzungen
 
-- Nginx Proxy Manager läuft in einem Container.
-- Das NPM-`data`-Verzeichnis ist als Hostpfad verfügbar (enthält `database.sqlite`).
-- Docker Socket (`/var/run/docker.sock`) ist auf dem Host vorhanden.
+- Nginx Proxy Manager mit erreichbarer REST-API (z.B. `http://npm.example.com:81/api`).
+- NPM-API-Zugangsdaten (`NPM_IDENTITY` / `NPM_SECRET`, i.d.R. Login-E-Mail und Passwort).
+- Netzwerkzugriff des Containers auf die NPM-API.
 - Docker Compose ist installiert.
+
+Es werden **kein** Docker-Socket, **kein** NPM-`data`-Volume und **kein** `sqlite3` benötigt.
+Der Container schreibt nicht direkt in NPMs Datenbank und führt kein `nginx -s reload` aus.
 
 ## Konfiguration
 
@@ -37,18 +45,21 @@ Der Container:
    ```env
    DDNS_HOST=your-dyndns-hostname-here
    ACCESS_LIST_NAME=Your-Access-List-Name
+   NPM_API_URL=http://npm.example.com:81/api
+   NPM_IDENTITY=your-npm-email@example.com
+   NPM_SECRET=your-npm-password
    CHECK_INTERVAL_SECONDS=300
-   NPM_CONTAINER_NAME=npm
-   NPM_DATA_PATH=/path/to/your/npm/data
-   DOCKER_SOCK_PATH=/var/run/docker.sock
    ```
 
-   - `DDNS_HOST`: DynDNS-Hostname (z.B. myfriend.example.com)
-   - `ACCESS_LIST_NAME`: Exakter Name der Access-List in NPM (wie in der GUI angezeigt)
-   - `CHECK_INTERVAL_SECONDS`: Prüfintervall in Sekunden (Standard: 300 = 5 Minuten)
-   - `NPM_CONTAINER_NAME`: Name des NPM-Containers (aus deinem NPM-docker-compose)
-   - `NPM_DATA_PATH`: Hostpfad zum NPM-`data`-Verzeichnis (dort liegt `database.sqlite`)
-   - `DOCKER_SOCK_PATH`: Pfad zum Docker-Socket (meist `/var/run/docker.sock`)
+   - `DDNS_HOST`: DynDNS-Hostname (Pflicht)
+   - `ACCESS_LIST_NAME`: Exakter Name der Access-List in NPM (Pflicht; muss eindeutig sein)
+   - `NPM_API_URL`: NPM-API-Basis-URL inklusive `/api` (Pflicht)
+   - `NPM_IDENTITY`: NPM-API-Identität, i.d.R. die Login-E-Mail (Pflicht)
+   - `NPM_SECRET`: NPM-API-Secret, i.d.R. das Passwort (Pflicht)
+   - `CHECK_INTERVAL_SECONDS`: Prüfintervall in Sekunden (optional, Standard: `300`)
+
+   Fehlende Pflichtvariablen brechen den Start mit einer klaren Fehlermeldung ab.
+   `.env` ist in `.gitignore` eingetragen und darf nicht eingecheckt werden.
 
 ## Variante 1: Lokales Build
 
@@ -63,7 +74,7 @@ docker compose up -d
 
 Diese Variante nutzt das bereits gebaute Image aus GitHub Container Registry (GHCR):
 
-- Image: `ghcr.io/begauns/npm-dyndns-updater:latest`
+- Image: `ghcr.io/begauns/npm-dyndns-updater:api-v1`
 
 Start:
 
@@ -73,14 +84,25 @@ docker compose -f docker-compose.image.yml up -d
 
 ## Funktionsweise im Detail
 
-- Das Script `update.sh` läuft in einer Endlosschleife mit einem Intervall von `CHECK_INTERVAL_SECONDS`.
+- Das Script `update.sh` läuft in einer Endlosschleife mit einem Intervall von
+  `CHECK_INTERVAL_SECONDS`.
 - Pro Durchlauf:
-  1. Der DynDNS-Hostname aus `DDNS_HOST` wird per `getent ahosts` in eine IPv4-Adresse aufgelöst.
-  2. In der NPM-Datenbank (`/data/database.sqlite`) wird die Access-List mit dem Namen aus
-     `ACCESS_LIST_NAME` gesucht (`access_list`-Tabelle).
-  3. Aus der Tabelle `access_list_client` werden alle `allow`-Einträge dieser Access-List gelesen.
-  4. Falls sich die IP geändert hat, werden die `address`-Felder dieser `allow`-Einträge auf die neue IP gesetzt.
-  5. Anschließend wird im NPM-Container `nginx -t` (Konfigurationsprüfung) und `nginx -s reload`
-     (Reload) ausgeführt.
-- Das NPM-`data`-Verzeichnis wird über `NPM_DATA_PATH` nach `/data` in den Updater-Container gemountet,
-  der Docker-Socket über `DOCKER_SOCK_PATH`.
+  1. Der DynDNS-Hostname aus `DDNS_HOST` wird per `getent ahosts` in eine IPv4-Adresse
+     aufgelöst.
+  2. Beim Start (oder solange noch kein Cache existiert) wird per `POST /tokens` ein
+     Token geholt, die Access-List über exakten Namen gesucht (genau ein Treffer; bei
+     0 oder mehreren Treffern wird ein Fehler geloggt und nichts geraten) und per
+     `GET /nginx/access-lists/{id}?expand=clients,items` gelesen. Die aktuelle
+     `allow`-Adresse wird lokal gecacht.
+  3. Ist die aufgelöste IP identisch mit dem Cache, erfolgt kein weiterer API-Aufruf.
+  4. Bei einer IP-Änderung wird die Access-List erneut gelesen, alle Clients mit
+     `directive: "allow"` erhalten die neue IP (falls kein `allow` existiert, wird ein
+     Eintrag ergänzt), andere Direktiven bleiben erhalten und gleiche
+     Adresse/Direktive-Paare werden dedupliziert.
+  5. Die vollständige Client-Liste wird per `PUT /nginx/access-lists/{id}` geschrieben.
+     Danach wird per `GET` verifiziert, dass die neue IP als `allow` enthalten ist.
+  6. Schlägt ein API-Aufruf fehl, wird der Fehler geloggt, der Cache nicht aktualisiert
+     und der nächste Durchlauf versucht es erneut.
+- Tokens, Secrets und Passwörter werden nicht geloggt; das Script läuft ohne `set -x`.
+- Der Container läuft als unprivilegierter Benutzer; Zugangsdaten werden nur zur Laufzeit
+  über Environment-Variablen übergeben und nicht ins Image geschrieben.

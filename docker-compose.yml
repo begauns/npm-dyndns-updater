@@ -10,9 +10,7 @@ services:
     environment:
       DDNS_HOST: "${DDNS_HOST}"
       ACCESS_LIST_NAME: "${ACCESS_LIST_NAME}"
-      CHECK_INTERVAL_SECONDS: "${CHECK_INTERVAL_SECONDS}"
-      NPM_CONTAINER_NAME: "${NPM_CONTAINER_NAME}"
-
-    volumes:
-      - ${NPM_DATA_PATH}:/data
-      - ${DOCKER_SOCK_PATH}:/var/run/docker.sock
+      NPM_API_URL: "${NPM_API_URL}"
+      NPM_IDENTITY: "${NPM_IDENTITY}"
+      NPM_SECRET: "${NPM_SECRET}"
+      CHECK_INTERVAL_SECONDS: "${CHECK_INTERVAL_SECONDS:-300}"
