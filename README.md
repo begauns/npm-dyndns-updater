@@ -9,7 +9,8 @@ Der Container:
 - löst regelmäßig einen DynDNS-Hostnamen per `getent ahosts` auf (erster IPv4-Treffer),
 - liest beim Start die aktuelle `allow`-Adresse der Access-List einmalig per API und
   cached sie lokal,
-- ruft die API danach nur bei einer IP-Änderung auf,
+- ruft die API danach nur bei einer IP-Änderung oder optional periodischer
+  Reconciliation (`RECONCILE_INTERVAL_SECONDS`) auf,
 - setzt bei einer Änderung alle `allow`-Einträge auf die neue IP (oder ergänzt einen,
   falls keiner existiert), behält andere Direktiven bei und dedupliziert die Clients,
 - schreibt die vollständige Client-Liste per `PUT` zurück und verifiziert das Ergebnis
@@ -49,14 +50,16 @@ Der Container schreibt nicht direkt in NPMs Datenbank und führt kein `nginx -s 
    NPM_IDENTITY=your-npm-email@example.com
    NPM_SECRET=your-npm-password
    CHECK_INTERVAL_SECONDS=300
+   RECONCILE_INTERVAL_SECONDS=3600
    ```
 
    - `DDNS_HOST`: DynDNS-Hostname (Pflicht)
    - `ACCESS_LIST_NAME`: Exakter Name der Access-List in NPM (Pflicht; muss eindeutig sein)
-   - `NPM_API_URL`: NPM-API-Basis-URL inklusive `/api` (Pflicht)
+   - `NPM_API_URL`: NPM-API-Basis-URL inklusive `/api` (Pflicht); nur über LAN, VPN oder HTTPS nutzen, da das NPM-Admin-Passwort übertragen wird
    - `NPM_IDENTITY`: NPM-API-Identität, i.d.R. die Login-E-Mail (Pflicht)
    - `NPM_SECRET`: NPM-API-Secret, i.d.R. das Passwort (Pflicht)
    - `CHECK_INTERVAL_SECONDS`: Prüfintervall in Sekunden (optional, Standard: `300`)
+   - `RECONCILE_INTERVAL_SECONDS`: optionale periodische API-Reconciliation in Sekunden (Standard: `3600`, `0` deaktiviert)
 
    Fehlende Pflichtvariablen brechen den Start mit einer klaren Fehlermeldung ab.
    `.env` ist in `.gitignore` eingetragen und darf nicht eingecheckt werden.
@@ -101,8 +104,18 @@ docker compose -f docker-compose.image.yml up -d
      Adresse/Direktive-Paare werden dedupliziert.
   5. Die vollständige Client-Liste wird per `PUT /nginx/access-lists/{id}` geschrieben.
      Danach wird per `GET` verifiziert, dass die neue IP als `allow` enthalten ist.
-  6. Schlägt ein API-Aufruf fehl, wird der Fehler geloggt, der Cache nicht aktualisiert
-     und der nächste Durchlauf versucht es erneut.
+  6. Schlägt ein API-Aufruf fehl, wird der Fehler geloggt, der Cache zurückgesetzt und
+     der nächste Durchlauf versucht es erneut (auch nach einem PUT mit anschließend
+     fehlgeschlagener Verifikation).
+  7. Optional prüft `RECONCILE_INTERVAL_SECONDS` den API-Zustand auch ohne IP-Wechsel
+     periodisch und korrigiert externe Abweichungen; `0` deaktiviert das.
+  8. Bei `SIGTERM`/`SIGINT` werden laufende Wartezeiten und aktive `curl`-Aufrufe
+     abgebrochen; vor jedem API-Schritt wird ein Abbruch geprüft.
 - Tokens, Secrets und Passwörter werden nicht geloggt; das Script läuft ohne `set -x`.
+  Die NPM-API-URL sollte wegen der Übertragung des Admin-Passworts nur im LAN, per VPN
+  oder über HTTPS erreichbar sein.
 - Der Container läuft als unprivilegierter Benutzer; Zugangsdaten werden nur zur Laufzeit
-  über Environment-Variablen übergeben und nicht ins Image geschrieben.
+  über Environment-Variablen übergeben und nicht ins Image geschrieben. Tokens werden
+  nicht in Prozess-Argumenten geführt; der Authorization-Header liegt nur temporär in
+  einer Datei mit Rechten `0600` im temporären Arbeitsverzeichnis und wird danach
+  gelöscht.

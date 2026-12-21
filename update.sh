@@ -21,6 +21,12 @@ if [[ ! "$INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
+RECONCILE_INTERVAL="${RECONCILE_INTERVAL_SECONDS:-3600}"
+if [[ ! "$RECONCILE_INTERVAL" =~ ^[0-9]+$ ]]; then
+  printf 'Fehler: RECONCILE_INTERVAL_SECONDS muss eine nicht-negative Ganzzahl sein\n' >&2
+  exit 1
+fi
+
 for cmd in curl jq getent awk; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     printf 'Fehler: benötigtes Kommando nicht gefunden: %s\n' "$cmd" >&2
@@ -30,9 +36,13 @@ done
 
 API_BASE="${NPM_API_URL%/}"
 CACHED_IP=""
+LAST_SYNC_AT=0
 STOP=0
 SLEEP_PID=""
+ACTIVE_CURL_PID=""
 HTTP_STATUS=""
+AUTH_TOKEN=""
+ACL_ID=""
 
 umask 077
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/npm-dyndns-updater.XXXXXX")" || {
@@ -40,31 +50,46 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/npm-dyndns-updater.XXXXXX")" || {
   exit 1
 }
 API_BODY="$TMP_DIR/api-response.json"
+API_STATUS_FILE="$TMP_DIR/api-status"
 
 log() {
   printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
 }
 
-cleanup() {
-  if [[ -n "$SLEEP_PID" ]]; then
-    kill "$SLEEP_PID" 2>/dev/null || true
+kill_pid() {
+  local pid="$1"
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null || true
   fi
+}
+
+cleanup() {
+  kill_pid "$SLEEP_PID"
+  kill_pid "$ACTIVE_CURL_PID"
   rm -rf -- "$TMP_DIR"
 }
 
 on_signal() {
   STOP=1
-  if [[ -n "$SLEEP_PID" ]]; then
-    kill "$SLEEP_PID" 2>/dev/null || true
-  fi
+  kill_pid "$SLEEP_PID"
+  kill_pid "$ACTIVE_CURL_PID"
 }
 
 trap cleanup EXIT
 trap on_signal TERM INT
 
+stop_check() {
+  if (( STOP != 0 )); then
+    log "Abbruch durch Signal/STOP"
+    return 1
+  fi
+  return 0
+}
+
 # Perform one HTTP request. Response body is stored in $API_BODY, status in
 # $HTTP_STATUS. Only method, endpoint label and status are logged; never tokens,
-# credentials or response bodies.
+# credentials or response bodies. The request runs in the background while
+# waiting so SIGTERM/INT can cancel an active curl promptly.
 http_request() {
   local method="$1"
   local url="$2"
@@ -72,31 +97,67 @@ http_request() {
   local body_file="${4:-}"
   local token="${5:-}"
 
+  stop_check || return 1
+
   local -a curl_args=(
     -sS
-    --connect-timeout 10
-    --max-time 30
+    --connect-timeout 5
+    --max-time 10
     -X "$method"
     -H "Accept: application/json"
     -o "$API_BODY"
     -w '%{http_code}'
   )
 
+  local header_file=""
   if [[ -n "$token" ]]; then
-    curl_args+=(-H "Authorization: Bearer $token")
+    if [[ ! "$token" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+      log "API-Fehler ($label): ungültiges Tokenformat"
+      return 1
+    fi
+    header_file="$TMP_DIR/curl-auth.conf"
+    printf 'header = "Authorization: Bearer %s"\n' "$token" > "$header_file"
+    chmod 600 -- "$header_file"
+    curl_args+=(-K "$header_file")
   fi
   if [[ -n "$body_file" ]]; then
     curl_args+=(-H "Content-Type: application/json" --data-binary "@$body_file")
   fi
 
+  : > "$API_STATUS_FILE"
+  curl "${curl_args[@]}" "$url" > "$API_STATUS_FILE" &
+  ACTIVE_CURL_PID=$!
+  if (( STOP != 0 )); then
+    kill_pid "$ACTIVE_CURL_PID"
+  fi
+
   local rc=0
-  HTTP_STATUS=$(curl "${curl_args[@]}" "$url")
+  wait "$ACTIVE_CURL_PID"
   rc=$?
+
+  if (( STOP != 0 )); then
+    wait "$ACTIVE_CURL_PID" 2>/dev/null || true
+    ACTIVE_CURL_PID=""
+    if [[ -n "$header_file" ]]; then
+      rm -f -- "$header_file"
+    fi
+    log "Abbruch ($label): Signal empfangen"
+    return 1
+  fi
+
+  ACTIVE_CURL_PID=""
+  if [[ -n "$header_file" ]]; then
+    rm -f -- "$header_file"
+  fi
+
   if (( rc != 0 )); then
     HTTP_STATUS="000"
     log "API-Fehler ($label): curl Exit-Code $rc"
     return 1
   fi
+
+  HTTP_STATUS=""
+  IFS= read -r HTTP_STATUS < "$API_STATUS_FILE" || true
   if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
     log "API-Fehler ($label): HTTP-Status $HTTP_STATUS"
     return 1
@@ -104,19 +165,28 @@ http_request() {
 }
 
 get_token() {
+  AUTH_TOKEN=""
+  stop_check || return 1
+
   local payload_file="$TMP_DIR/token-request.json"
-  if ! jq -n --arg identity "$NPM_IDENTITY" --arg secret "$NPM_SECRET" \
-      '{identity: $identity, secret: $secret}' > "$payload_file"; then
+  if ! jq -n '{identity: env.NPM_IDENTITY, secret: env.NPM_SECRET}' > "$payload_file"; then
     log "Fehler: Token-Anfrage konnte nicht erstellt werden"
     rm -f -- "$payload_file"
     return 1
   fi
+  chmod 600 -- "$payload_file"
 
+  stop_check || {
+    rm -f -- "$payload_file"
+    return 1
+  }
   if ! http_request POST "$API_BASE/tokens" "POST /tokens" "$payload_file"; then
     rm -f -- "$payload_file"
     return 1
   fi
   rm -f -- "$payload_file"
+
+  stop_check || return 1
 
   local token
   token=$(jq -r 'if type == "object" and (.token | type) == "string" then .token else empty end' \
@@ -125,14 +195,18 @@ get_token() {
     log "API-Fehler (POST /tokens): Antwort enthält kein gültiges Token"
     return 1
   fi
-  printf '%s' "$token"
+  AUTH_TOKEN="$token"
 }
 
 find_access_list_id() {
+  ACL_ID=""
+  stop_check || return 1
+
   local token="$1"
   if ! http_request GET "$API_BASE/nginx/access-lists" "GET /nginx/access-lists" "" "$token"; then
     return 1
   fi
+  stop_check || return 1
 
   local match_count
   match_count=$(jq --arg name "$ACCESS_LIST_NAME" \
@@ -161,24 +235,32 @@ find_access_list_id() {
     log "API-Fehler: Access-List '$ACCESS_LIST_NAME' hat keine gültige ID"
     return 1
   fi
-  printf '%s' "$acl_id"
+  stop_check || return 1
+  ACL_ID="$acl_id"
 }
 
 sync_access_list() {
   local new_ip="$1"
-  local token acl_id
 
-  token=$(get_token) || {
+  stop_check || return 1
+
+  get_token || {
     log "Token konnte nicht geholt werden"
     return 1
   }
-  acl_id=$(find_access_list_id "$token") || return 1
+  local token="$AUTH_TOKEN"
+  stop_check || return 1
+
+  find_access_list_id "$token" || return 1
+  local acl_id="$ACL_ID"
+  stop_check || return 1
 
   local get_label="GET /nginx/access-lists/$acl_id"
   if ! http_request GET "$API_BASE/nginx/access-lists/$acl_id?expand=clients,items" \
       "$get_label" "" "$token"; then
     return 1
   fi
+  stop_check || return 1
 
   if ! jq -e '(.clients | type) == "array"' "$API_BODY" >/dev/null 2>&1; then
     log "API-Fehler ($get_label): '.clients' fehlt oder ist kein Array"
@@ -200,7 +282,9 @@ sync_access_list() {
     "$API_BODY" 2>/dev/null) || first_allow=""
 
   if (( allow_count > 0 && unique_allows == 1 )) && [[ "$first_allow" == "$new_ip" ]]; then
+    stop_check || return 1
     CACHED_IP="$new_ip"
+    LAST_SYNC_AT=$SECONDS
     log "Access-List '$ACCESS_LIST_NAME' (ID $acl_id) bereits aktuell: $new_ip"
     return 0
   fi
@@ -237,17 +321,23 @@ sync_access_list() {
     return 1
   fi
 
+  stop_check || {
+    rm -f -- "$payload_file"
+    return 1
+  }
   if ! http_request PUT "$API_BASE/nginx/access-lists/$acl_id" \
       "PUT /nginx/access-lists/$acl_id" "$payload_file" "$token"; then
     rm -f -- "$payload_file"
     return 1
   fi
   rm -f -- "$payload_file"
+  stop_check || return 1
 
   if ! http_request GET "$API_BASE/nginx/access-lists/$acl_id?expand=clients,items" \
       "GET /nginx/access-lists/$acl_id (Verifikation)" "" "$token"; then
     return 1
   fi
+  stop_check || return 1
   if ! jq -e --arg ip "$new_ip" '
       if (.clients | type) == "array" then
         any(.clients[]; (.directive == "allow") and (.address == $ip))
@@ -256,8 +346,10 @@ sync_access_list() {
     log "Verifikation fehlgeschlagen: $new_ip ist nicht als allow in Access-List '$ACCESS_LIST_NAME' (ID $acl_id)"
     return 1
   fi
+  stop_check || return 1
 
   CACHED_IP="$new_ip"
+  LAST_SYNC_AT=$SECONDS
   log "Access-List '$ACCESS_LIST_NAME' (ID $acl_id) auf $new_ip aktualisiert und verifiziert"
 }
 
@@ -275,6 +367,9 @@ wait_interval() {
   fi
   sleep "$INTERVAL" &
   SLEEP_PID=$!
+  if (( STOP != 0 )); then
+    kill_pid "$SLEEP_PID"
+  fi
   wait "$SLEEP_PID" 2>/dev/null || true
   SLEEP_PID=""
 }
@@ -285,10 +380,23 @@ while (( STOP == 0 )); do
   if [[ -z "$NEW_IP" ]]; then
     log "Konnte IPv4 für '$DDNS_HOST' nicht auflösen"
   elif [[ -n "$CACHED_IP" && "$CACHED_IP" == "$NEW_IP" ]]; then
-    :
+    if (( RECONCILE_INTERVAL > 0 && SECONDS - LAST_SYNC_AT >= RECONCILE_INTERVAL )); then
+      log "Periodische Reconciliation für $NEW_IP (Intervall ${RECONCILE_INTERVAL}s)"
+      if ! sync_access_list "$NEW_IP"; then
+        CACHED_IP=""
+        if (( STOP != 0 )); then
+          break
+        fi
+        log "Reconciliation für $NEW_IP fehlgeschlagen; Cache zurückgesetzt"
+      fi
+    fi
   else
     if ! sync_access_list "$NEW_IP"; then
-      log "Synchronisierung für $NEW_IP fehlgeschlagen; Cache bleibt unverändert"
+      CACHED_IP=""
+      if (( STOP != 0 )); then
+        break
+      fi
+      log "Synchronisierung für $NEW_IP fehlgeschlagen; Cache zurückgesetzt"
     fi
   fi
 
